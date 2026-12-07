@@ -1,0 +1,11 @@
+<Solution>
+  <Configurations>
+    <Platform Name="x64" />
+    <Platform Name="x86" />
+  </Configurations>
+  <Project Path="Client/Client.vcxitems" />
+  <Project Path="Engine/Engine.vcxproj" />
+  <Project Path="Protocol/Protocol.vcxitems" />
+  <Project Path="Server/Server.vcxitems" />
+  <Project Path="Test/Test.vcxproj" />
+</Solution>

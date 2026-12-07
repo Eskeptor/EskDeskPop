@@ -1,0 +1,8 @@
+1. Desktop Duplication API
+: https://learn.microsoft.com/en-us/windows/win32/direct3ddxgi/desktop-dup-api
+
+2. DXGI
+: https://learn.microsoft.com/en-us/windows/win32/direct3ddxgi/dx-graphics-dxgi
+
+3. Direct3D 11 Devices
+: https://learn.microsoft.com/en-us/windows/win32/direct3d11/overviews-direct3d-11-devices-intro
