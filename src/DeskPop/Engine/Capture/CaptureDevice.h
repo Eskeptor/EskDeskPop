@@ -15,12 +15,17 @@ namespace esk::deskpop::engine::capture
         CCaptureDevice();
 
         HRESULT Initialize();
+        HRESULT CaptureFrame(UINT nOutputIndex);
+        HRESULT InitializeDuplication(UINT nOutputIndex);
         void PrintOutputs() const;
 
     private:
-        Microsoft::WRL::ComPtr<IDXGIAdapter> GetAdapter();
+        HRESULT InitializeAdapter();
+        HRESULT InitializeDevice();
+        HRESULT EnumerateOutputs();
 
     private:
+        Microsoft::WRL::ComPtr<IDXGIAdapter> m_pAdapter;
         Microsoft::WRL::ComPtr<ID3D11Device> m_pDevice;
         Microsoft::WRL::ComPtr<ID3D11DeviceContext> m_pContext;
         std::vector<SDxgiOutputInfo> m_outputs;
