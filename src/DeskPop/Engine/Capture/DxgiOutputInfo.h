@@ -11,6 +11,7 @@ namespace esk::deskpop::engine::capture
         Microsoft::WRL::ComPtr<IDXGIOutput> Output;
         Microsoft::WRL::ComPtr<IDXGIOutput1> Output1;
         Microsoft::WRL::ComPtr<IDXGIOutputDuplication> Duplication;
+        Microsoft::WRL::ComPtr<ID3D11Texture2D> StagingTexture;
 
         DXGI_OUTPUT_DESC Desc;
     };

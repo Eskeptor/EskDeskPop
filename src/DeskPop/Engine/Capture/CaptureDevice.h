@@ -17,12 +17,14 @@ namespace esk::deskpop::engine::capture
         HRESULT Initialize();
         HRESULT CaptureFrame(UINT nOutputIndex);
         HRESULT InitializeDuplication(UINT nOutputIndex);
+        bool SaveBitmap(const std::string& strFilePath, BYTE* pData, UINT nWidth, UINT nHeight, UINT nRowPitch);
         void PrintOutputs() const;
 
     private:
         HRESULT InitializeAdapter();
         HRESULT InitializeDevice();
         HRESULT EnumerateOutputs();
+        HRESULT InitializeStagingTexture(UINT nOutputIndex);
 
     private:
         Microsoft::WRL::ComPtr<IDXGIAdapter> m_pAdapter;

@@ -2,6 +2,9 @@
 
 #include <dxgi1_2.h>
 #include <iostream>
+#include <Windows.h>
+#include <fstream>
+#include <format>
 
 #include "CaptureDevice.h"
 
@@ -53,14 +56,16 @@ namespace esk::deskpop::engine::capture
         {
             return E_INVALIDARG;
         }
-        if (m_outputs[nOutputIndex].Duplication == nullptr)
+
+        SDxgiOutputInfo* pCurOutput = &m_outputs[nOutputIndex];
+        if (pCurOutput->Duplication == nullptr)
         {
             return E_FAIL;
         }
 
         DXGI_OUTDUPL_FRAME_INFO frameInfo{ 0, };
         Microsoft::WRL::ComPtr<IDXGIResource> pResource = nullptr;
-        HRESULT hr = m_outputs[nOutputIndex].Duplication->AcquireNextFrame(500, &frameInfo, pResource.GetAddressOf());
+        HRESULT hr = pCurOutput->Duplication->AcquireNextFrame(500, &frameInfo, pResource.GetAddressOf());
         if (FAILED(hr))
         {
             return hr;
@@ -70,7 +75,7 @@ namespace esk::deskpop::engine::capture
         hr = pResource.As(&pTexture);
         if (FAILED(hr))
         {
-            HRESULT inHr = m_outputs[nOutputIndex].Duplication->ReleaseFrame();
+            HRESULT inHr = pCurOutput->Duplication->ReleaseFrame();
             std::wcout << L"ReleaseFrame HRESULT: " << std::hex << inHr << std::endl;
             return hr;
         }
@@ -86,80 +91,42 @@ namespace esk::deskpop::engine::capture
             << L"CPUAccessFlags: " << descTexture.CPUAccessFlags << std::endl
             << L"BindFlags: " << descTexture.BindFlags << std::endl;
 
-        D3D11_TEXTURE2D_DESC descStaging = descTexture;
-        descStaging.Usage = D3D11_USAGE_STAGING;
-        descStaging.BindFlags = 0;
-        descStaging.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
-        descStaging.MiscFlags = 0;
-
-        Microsoft::WRL::ComPtr<ID3D11Texture2D> pStagingTexture = nullptr;
-        hr = m_pDevice->CreateTexture2D(&descStaging, nullptr, pStagingTexture.GetAddressOf());
-        if (FAILED(hr))
+        if (pCurOutput->StagingTexture == nullptr)
         {
-            m_outputs[nOutputIndex].Duplication->ReleaseFrame();
-            return hr;
+            pCurOutput->Duplication->ReleaseFrame();
+            return E_FAIL;
+        }
+        D3D11_TEXTURE2D_DESC descStaging{};
+        pCurOutput->StagingTexture->GetDesc(&descStaging);
+        if (descStaging.Width != descTexture.Width ||
+            descStaging.Height != descTexture.Height ||
+            descStaging.Format != descTexture.Format)
+        {
+            pCurOutput->Duplication->ReleaseFrame();
+            return E_FAIL;
         }
 
-        m_pContext->CopyResource(pStagingTexture.Get(), pTexture.Get());
+        m_pContext->CopyResource(pCurOutput->StagingTexture.Get(), pTexture.Get());
 
         D3D11_MAPPED_SUBRESOURCE mappedResource;
-        hr = m_pContext->Map(pStagingTexture.Get(), 0, D3D11_MAP_READ, 0, &mappedResource);
+        hr = m_pContext->Map(pCurOutput->StagingTexture.Get(), 0, D3D11_MAP_READ, 0, &mappedResource);
         if (FAILED(hr))
         {
-            m_outputs[nOutputIndex].Duplication->ReleaseFrame();
+            pCurOutput->Duplication->ReleaseFrame();
             return hr;
         }
-        //BYTE* pRow = static_cast<BYTE*>(mappedResource.pData) + (descTexture.Height / 2) * mappedResource.RowPitch;
-        //BYTE* pPixel = pRow + (descTexture.Width / 2) * 4; // Assuming DXGI_FORMAT_B8G8R8A8_UNORM
-        //std::wcout << L"Pixel at center (BGR): (" << static_cast<int>(pPixel[0]) << L", " << static_cast<int>(pPixel[1]) << L", " << static_cast<int>(pPixel[2]) << L")" << std::endl;
 
+        // 테스트를 위한 Bitmap 저장
         {
+            clock_t currentTime = clock();
             BYTE* pData = static_cast<BYTE*>(mappedResource.pData);
-
-            BYTE minValue = 255;
-            BYTE maxValue = 0;
-            UINT nonZeroCount = 0;
-
-            for (UINT y = 0; y < descTexture.Height; ++y)
-            {
-                BYTE* pRow = pData + y * mappedResource.RowPitch;
-
-                for (UINT x = 0; x < descTexture.Width; ++x)
-                {
-                    BYTE* pPixel = pRow + x * 4;
-
-                    for (UINT c = 0; c < 3; ++c)
-                    {
-                        minValue = min(minValue, pPixel[c]);
-                        maxValue = max(maxValue, pPixel[c]);
-
-                        if (pPixel[c] != 0)
-                            ++nonZeroCount;
-                    }
-                }
-            }
-
-            std::wcout
-                << L"\n========== Capture Result ==========" << std::endl
-                << L"AccumulatedFrames: "
-                << frameInfo.AccumulatedFrames << std::endl
-                << L"LastPresentTime: "
-                << frameInfo.LastPresentTime.QuadPart << std::endl
-                << L"LastMouseUpdateTime: "
-                << frameInfo.LastMouseUpdateTime.QuadPart << std::endl
-                << L"PointerShapeBufferSize: "
-                << frameInfo.PointerShapeBufferSize << std::endl
-                << L"Width: " << descTexture.Width << std::endl
-                << L"Height: " << descTexture.Height << std::endl
-                << L"RowPitch: " << mappedResource.RowPitch << std::endl
-                << L"Min Value: " << static_cast<int>(minValue) << std::endl
-                << L"Max Value: " << static_cast<int>(maxValue) << std::endl
-                << L"Non-zero Pixels: " << nonZeroCount << std::endl;
+            std::string strFileName = std::format("CapturedFrame_{}.bmp", currentTime);
+            SaveBitmap(strFileName, pData, descTexture.Width, descTexture.Height, mappedResource.RowPitch);
         }
 
-        m_pContext->Unmap(pStagingTexture.Get(), 0);
+        m_pContext->Unmap(pCurOutput->StagingTexture.Get(), 0);
 
-        m_outputs[nOutputIndex].Duplication->ReleaseFrame();
+        pCurOutput->Duplication->ReleaseFrame();
         return S_OK;
     }
 
@@ -169,22 +136,86 @@ namespace esk::deskpop::engine::capture
         {
             return E_INVALIDARG;
         }
-        if (m_outputs[nOutputIndex].Duplication != nullptr)
+        SDxgiOutputInfo* pCurOutput = &m_outputs[nOutputIndex];
+        if (pCurOutput->Duplication != nullptr)
         {
             return S_OK;
         }
-        if (!m_outputs[nOutputIndex].Desc.AttachedToDesktop)
+        if (!pCurOutput->Desc.AttachedToDesktop)
         {
             return DXGI_ERROR_NOT_CURRENTLY_AVAILABLE;
         }
         Microsoft::WRL::ComPtr<IDXGIOutputDuplication> pDuplication = nullptr;
-        HRESULT hr = m_outputs[nOutputIndex].Output1->DuplicateOutput(m_pDevice.Get(), pDuplication.GetAddressOf());
+        HRESULT hr = pCurOutput->Output1->DuplicateOutput(m_pDevice.Get(), pDuplication.GetAddressOf());
         if (FAILED(hr))
         {
             return hr;
         }
-        m_outputs[nOutputIndex].Duplication = std::move(pDuplication);
-        return S_OK;
+        pCurOutput->Duplication = std::move(pDuplication);
+
+        hr = InitializeStagingTexture(nOutputIndex);
+        if (FAILED(hr))
+        {
+            pCurOutput->Duplication.Reset();
+            return hr;
+        }
+
+        return hr;
+    }
+
+    bool CCaptureDevice::SaveBitmap(
+        const std::string& strFilePath,
+        BYTE* pData,
+        UINT nWidth,
+        UINT nHeight,
+        UINT nRowPitch)
+    {
+        if (strFilePath.empty())
+        {
+            return false;
+        }
+        if (pData == nullptr ||
+            nWidth == 0 ||
+            nHeight == 0 ||
+            nRowPitch == 0)
+        {
+            return false;
+        }
+
+        std::ofstream file(strFilePath, std::ios::binary);
+        if (!file.is_open())
+        {
+            return false;
+        }
+        
+        BITMAPFILEHEADER fileHeader{ 0, };
+        fileHeader.bfType = 0x4D42; // 'BM'
+        fileHeader.bfOffBits = sizeof(BITMAPFILEHEADER) + sizeof(BITMAPINFOHEADER);
+        fileHeader.bfSize = sizeof(BITMAPFILEHEADER) + sizeof(BITMAPINFOHEADER) +
+            static_cast<uint64_t>(static_cast<DWORD>(nWidth)) * nHeight * 4;
+        file.write(reinterpret_cast<const char*>(&fileHeader), sizeof(BITMAPFILEHEADER));
+
+        BITMAPINFOHEADER infoHeader{ 0, };
+        infoHeader.biSize = sizeof(BITMAPINFOHEADER);
+        infoHeader.biWidth = nWidth;
+        infoHeader.biHeight = nHeight;
+        infoHeader.biPlanes = 1;
+        infoHeader.biBitCount = 32; // Assuming 32 bits per pixel (BGRA)
+        infoHeader.biCompression = BI_RGB;
+        infoHeader.biSizeImage = nWidth * nHeight * 4;
+        file.write(reinterpret_cast<const char*>(&infoHeader), sizeof(BITMAPINFOHEADER));
+
+        UINT rowSize = nWidth * 4;
+        std::vector<BYTE> rowBuffer(rowSize);
+        for (int y = nHeight - 1; y >= 0; --y)
+        {
+            BYTE* pRow = pData + y * nRowPitch;
+            ::memcpy_s(rowBuffer.data(), rowSize, pRow, rowSize);
+            file.write(reinterpret_cast<const char*>(rowBuffer.data()), rowSize);
+        }
+        file.close();
+
+        return file.good();
     }
 
     void CCaptureDevice::PrintOutputs() const
@@ -317,7 +348,7 @@ namespace esk::deskpop::engine::capture
                 return hr;
             }
 
-            m_outputs.emplace_back(SDxgiOutputInfo{ std::move(pOutput), std::move(pOutput1), nullptr, descOutput });
+            m_outputs.emplace_back(SDxgiOutputInfo{ std::move(pOutput), std::move(pOutput1), nullptr, nullptr, descOutput });
 
             ++nOutput;
             hr = m_pAdapter->EnumOutputs(nOutput, pOutput.GetAddressOf());
@@ -326,5 +357,45 @@ namespace esk::deskpop::engine::capture
         return S_OK;
     }
 
-    
+    HRESULT CCaptureDevice::InitializeStagingTexture(UINT nOutputIndex)
+    {
+        if (nOutputIndex >= m_outputs.size())
+        {
+            return E_INVALIDARG;
+        }
+
+        SDxgiOutputInfo* pOutputInfo = &m_outputs[nOutputIndex];
+        if (pOutputInfo->StagingTexture != nullptr)
+        {
+            return S_OK;
+        }
+        if (pOutputInfo->Duplication == nullptr)
+        {
+            return E_FAIL;
+        }
+        
+        DXGI_OUTDUPL_DESC descDuplication{};
+        pOutputInfo->Duplication->GetDesc(&descDuplication);
+        if (descDuplication.ModeDesc.Width == 0 ||
+            descDuplication.ModeDesc.Height == 0)
+        {
+            return E_FAIL;
+        }
+        
+        D3D11_TEXTURE2D_DESC descStaging{};
+        descStaging.Width = descDuplication.ModeDesc.Width;
+        descStaging.Height = descDuplication.ModeDesc.Height;
+        descStaging.MipLevels = 1;
+        descStaging.ArraySize = 1;
+        descStaging.Format = descDuplication.ModeDesc.Format;
+        descStaging.SampleDesc.Count = 1;
+        descStaging.SampleDesc.Quality = 0;
+        descStaging.Usage = D3D11_USAGE_STAGING;
+        descStaging.BindFlags = 0;
+        descStaging.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+        descStaging.MiscFlags = 0;
+        
+        HRESULT hr = m_pDevice->CreateTexture2D(&descStaging, nullptr, pOutputInfo->StagingTexture.GetAddressOf());
+        return hr;
+    }
 } // namespace esk::deskpop::engine::capture
