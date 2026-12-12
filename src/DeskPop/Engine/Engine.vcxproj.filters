@@ -39,6 +39,12 @@
     <ClInclude Include="Capture\DxgiOutputInfo.h">
       <Filter>Capture</Filter>
     </ClInclude>
+    <ClInclude Include="Capture\DxgiMouseInfo.h">
+      <Filter>Capture</Filter>
+    </ClInclude>
+    <ClInclude Include="Capture\CaptureStatistics.h">
+      <Filter>Capture</Filter>
+    </ClInclude>
   </ItemGroup>
   <ItemGroup>
     <ClCompile Include="pch.cpp">

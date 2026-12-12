@@ -5,6 +5,7 @@
 #include <Windows.h>
 #include <fstream>
 #include <format>
+#include <chrono>
 
 #include "CaptureDevice.h"
 
@@ -14,6 +15,9 @@ namespace esk::deskpop::engine::capture
         : m_pAdapter(nullptr)
         , m_pDevice(nullptr)
         , m_pContext(nullptr)
+        , m_bIsCapturing(false)
+        , m_stMouseInfo{}
+        , m_stStatistics{ 0, }
     {
         m_outputs.reserve(3);
     }
@@ -41,125 +45,75 @@ namespace esk::deskpop::engine::capture
         return S_OK;
     }
 
-    HRESULT CCaptureDevice::CaptureFrame(UINT nOutputIndex)
+    HRESULT CCaptureDevice::StartCapture(UINT nOutputIndex)
     {
-        // 프레임 획득 플로우
-        //    IDXGIOutputDuplication::AcquireNextFrame
-        //    IDXGIResource::QueryInterface(ID3D11Texture2D)
-        //    ID311Texture2D::GetDesc()
-        //    D3D11_TEXTURE2D_DESC::Width, Height, Format
-        //    ID3D11DeviceContext::CopyResource (ID3D11Texture2D)
-        //    ID3D11DeviceContext::Map (ID3D11Texture2D)
-        //    IDXGIOutputDuplication::ReleaseFrame
-    
+        using sclock = std::chrono::steady_clock;
+
+        if (m_bIsCapturing.load())
+        {
+            return E_FAIL; // 이미 캡처 중인 경우
+        }
         if (nOutputIndex >= m_outputs.size())
         {
             return E_INVALIDARG;
         }
 
-        SDxgiOutputInfo* pCurOutput = &m_outputs[nOutputIndex];
-        if (pCurOutput->Duplication == nullptr)
-        {
-            return E_FAIL;
-        }
-
-        DXGI_OUTDUPL_FRAME_INFO frameInfo{ 0, };
-        Microsoft::WRL::ComPtr<IDXGIResource> pResource = nullptr;
-        HRESULT hr = pCurOutput->Duplication->AcquireNextFrame(500, &frameInfo, pResource.GetAddressOf());
+        HRESULT hr = InitializeDuplication(nOutputIndex);
         if (FAILED(hr))
         {
             return hr;
         }
 
-        Microsoft::WRL::ComPtr<ID3D11Texture2D> pTexture = nullptr;
-        hr = pResource.As(&pTexture);
-        if (FAILED(hr))
+        sclock::time_point startTime = sclock::now();
+        sclock::time_point measureStartTime = startTime;
+        m_stStatistics.AcquireFrameCount = 0;
+        m_stStatistics.DesktopImageFrameCount = 0;
+
+        m_bIsCapturing.store(true);
+        while (true)
         {
-            HRESULT inHr = pCurOutput->Duplication->ReleaseFrame();
-            std::wcout << L"ReleaseFrame HRESULT: " << std::hex << inHr << std::endl;
-            return hr;
+            if (!m_bIsCapturing.load())
+            {
+                hr = S_OK;
+                break;
+            }
+
+            hr = CaptureFrame(nOutputIndex);
+            if (hr == DXGI_ERROR_WAIT_TIMEOUT)
+            {
+                continue;
+            }
+            if (hr == DXGI_ERROR_ACCESS_LOST)
+            {
+                std::wcout << L"Access lost for output " << nOutputIndex << L". Reinitializing duplication..." << std::endl;
+                ReleaseDuplication(nOutputIndex);
+                hr = InitializeDuplication(nOutputIndex);
+                if (FAILED(hr))
+                {
+                    std::cerr << "Failed to reinitialize duplication for output " << nOutputIndex << ". HRESULT: " << hr << std::endl;
+                    break;
+                }
+                continue;
+            }
+            if (FAILED(hr))
+            {
+                std::cerr << "Failed to capture frame for output " << nOutputIndex << ". HRESULT: " << hr << std::endl;
+                break;
+            }
+
+            sclock::time_point currentTime = sclock::now();
+            double dElapsed = std::chrono::duration<double>(currentTime - measureStartTime).count();
+            if (dElapsed >= 1.0)
+            {
+                double dAcquireFPS = m_stStatistics.AcquireFrameCount / dElapsed;
+                double dDesktopImageFPS = m_stStatistics.DesktopImageFrameCount / dElapsed;
+                std::wcout << L"Acquire FPS: " << dAcquireFPS << L", Desktop Image FPS: " << dDesktopImageFPS << std::endl;
+                m_stStatistics.AcquireFrameCount = 0;
+                m_stStatistics.DesktopImageFrameCount = 0;
+                measureStartTime = currentTime;
+            }
         }
-
-        D3D11_TEXTURE2D_DESC descTexture;
-        pTexture->GetDesc(&descTexture);
-
-        std::wcout
-            << L"Width: " << descTexture.Width << std::endl
-            << L"Height: " << descTexture.Height << std::endl
-            << L"Format: " << descTexture.Format << std::endl
-            << L"Usage: " << descTexture.Usage << std::endl
-            << L"CPUAccessFlags: " << descTexture.CPUAccessFlags << std::endl
-            << L"BindFlags: " << descTexture.BindFlags << std::endl;
-
-        if (pCurOutput->StagingTexture == nullptr)
-        {
-            pCurOutput->Duplication->ReleaseFrame();
-            return E_FAIL;
-        }
-        D3D11_TEXTURE2D_DESC descStaging{};
-        pCurOutput->StagingTexture->GetDesc(&descStaging);
-        if (descStaging.Width != descTexture.Width ||
-            descStaging.Height != descTexture.Height ||
-            descStaging.Format != descTexture.Format)
-        {
-            pCurOutput->Duplication->ReleaseFrame();
-            return E_FAIL;
-        }
-
-        m_pContext->CopyResource(pCurOutput->StagingTexture.Get(), pTexture.Get());
-
-        D3D11_MAPPED_SUBRESOURCE mappedResource;
-        hr = m_pContext->Map(pCurOutput->StagingTexture.Get(), 0, D3D11_MAP_READ, 0, &mappedResource);
-        if (FAILED(hr))
-        {
-            pCurOutput->Duplication->ReleaseFrame();
-            return hr;
-        }
-
-        // 테스트를 위한 Bitmap 저장
-        {
-            clock_t currentTime = clock();
-            BYTE* pData = static_cast<BYTE*>(mappedResource.pData);
-            std::string strFileName = std::format("CapturedFrame_{}.bmp", currentTime);
-            SaveBitmap(strFileName, pData, descTexture.Width, descTexture.Height, mappedResource.RowPitch);
-        }
-
-        m_pContext->Unmap(pCurOutput->StagingTexture.Get(), 0);
-
-        pCurOutput->Duplication->ReleaseFrame();
-        return S_OK;
-    }
-
-    HRESULT CCaptureDevice::InitializeDuplication(UINT nOutputIndex)
-    {
-        if (nOutputIndex >= m_outputs.size())
-        {
-            return E_INVALIDARG;
-        }
-        SDxgiOutputInfo* pCurOutput = &m_outputs[nOutputIndex];
-        if (pCurOutput->Duplication != nullptr)
-        {
-            return S_OK;
-        }
-        if (!pCurOutput->Desc.AttachedToDesktop)
-        {
-            return DXGI_ERROR_NOT_CURRENTLY_AVAILABLE;
-        }
-        Microsoft::WRL::ComPtr<IDXGIOutputDuplication> pDuplication = nullptr;
-        HRESULT hr = pCurOutput->Output1->DuplicateOutput(m_pDevice.Get(), pDuplication.GetAddressOf());
-        if (FAILED(hr))
-        {
-            return hr;
-        }
-        pCurOutput->Duplication = std::move(pDuplication);
-
-        hr = InitializeStagingTexture(nOutputIndex);
-        if (FAILED(hr))
-        {
-            pCurOutput->Duplication.Reset();
-            return hr;
-        }
-
+        m_bIsCapturing.store(false);
         return hr;
     }
 
@@ -397,5 +351,195 @@ namespace esk::deskpop::engine::capture
         
         HRESULT hr = m_pDevice->CreateTexture2D(&descStaging, nullptr, pOutputInfo->StagingTexture.GetAddressOf());
         return hr;
+    }
+
+    HRESULT CCaptureDevice::CaptureFrame(UINT nOutputIndex)
+    {
+        // 프레임 획득 플로우
+        //    IDXGIOutputDuplication::AcquireNextFrame
+        //    IDXGIResource::QueryInterface(ID3D11Texture2D)
+        //    ID311Texture2D::GetDesc()
+        //    D3D11_TEXTURE2D_DESC::Width, Height, Format
+        //    ID3D11DeviceContext::CopyResource (ID3D11Texture2D)
+        //    ID3D11DeviceContext::Map (ID3D11Texture2D)
+        //    IDXGIOutputDuplication::ReleaseFrame
+
+        if (nOutputIndex >= m_outputs.size())
+        {
+            return E_INVALIDARG;
+        }
+
+        SDxgiOutputInfo* pCurOutput = &m_outputs[nOutputIndex];
+        if (pCurOutput->Duplication == nullptr)
+        {
+            return E_FAIL;
+        }
+
+        DXGI_OUTDUPL_FRAME_INFO frameInfo{ 0, };
+        Microsoft::WRL::ComPtr<IDXGIResource> pResource = nullptr;
+        HRESULT hr = pCurOutput->Duplication->AcquireNextFrame(500, &frameInfo, pResource.GetAddressOf());
+        if (FAILED(hr))
+        {
+            return hr;
+        }
+        ++m_stStatistics.AcquireFrameCount;
+        if (frameInfo.LastMouseUpdateTime.QuadPart != 0)
+        {
+            m_stMouseInfo.CursorPosition = frameInfo.PointerPosition.Position;
+            m_stMouseInfo.CursorVisible = frameInfo.PointerPosition.Visible;
+            m_stMouseInfo.LastMouseUpdateTime = frameInfo.LastMouseUpdateTime;
+        }
+        if (frameInfo.PointerShapeBufferSize != 0)
+        {
+            const UINT requiredSize = frameInfo.PointerShapeBufferSize;
+            if (m_stMouseInfo.ShapeBuffer.size() < requiredSize)
+            {
+                m_stMouseInfo.ShapeBuffer.resize(requiredSize);
+            }
+            UINT bufferSize = static_cast<UINT>(m_stMouseInfo.ShapeBuffer.size());
+            hr = pCurOutput->Duplication->GetFramePointerShape(
+                bufferSize,
+                m_stMouseInfo.ShapeBuffer.data(),
+                &bufferSize,
+                &m_stMouseInfo.ShapeInfo);
+
+            if (SUCCEEDED(hr))
+            {
+                m_stMouseInfo.ShapeBufferSize = bufferSize;
+                m_stMouseInfo.IsEnableShape = true;
+            }
+        }
+        if (frameInfo.LastPresentTime.QuadPart == 0)
+        {
+            // 프레임이 없는 경우
+            hr = pCurOutput->Duplication->ReleaseFrame();
+            return hr;
+        }
+        ++m_stStatistics.DesktopImageFrameCount;
+
+#ifdef TEST_OUTPUT_FREAME_INFO
+        static std::chrono::steady_clock::time_point startTime = std::chrono::steady_clock::now();
+        std::chrono::steady_clock::time_point currentTime = std::chrono::steady_clock::now();
+        double dElapsed = std::chrono::duration<double>(currentTime - startTime).count();
+        if (dElapsed >= 1.0)
+        {
+            std::cout
+                << "AccumulatedFrames: " << frameInfo.AccumulatedFrames
+                << ", LastPresentTime: " << frameInfo.LastPresentTime.QuadPart
+                << ", LastMouseUpdateTime: " << frameInfo.LastMouseUpdateTime.QuadPart
+                << std::endl;
+            startTime = currentTime;
+        }
+#endif
+
+        Microsoft::WRL::ComPtr<ID3D11Texture2D> pTexture = nullptr;
+        hr = pResource.As(&pTexture);
+        if (FAILED(hr))
+        {
+            HRESULT inHr = pCurOutput->Duplication->ReleaseFrame();
+            std::wcout << L"ReleaseFrame HRESULT: " << std::hex << inHr << std::endl;
+            return hr;
+        }
+
+        D3D11_TEXTURE2D_DESC descTexture;
+        pTexture->GetDesc(&descTexture);
+
+#ifdef TEST_OUTPUT_DESC
+        std::wcout
+            << L"Width: " << descTexture.Width << std::endl
+            << L"Height: " << descTexture.Height << std::endl
+            << L"Format: " << descTexture.Format << std::endl
+            << L"Usage: " << descTexture.Usage << std::endl
+            << L"CPUAccessFlags: " << descTexture.CPUAccessFlags << std::endl
+            << L"BindFlags: " << descTexture.BindFlags << std::endl;
+#endif
+
+        if (pCurOutput->StagingTexture == nullptr)
+        {
+            pCurOutput->Duplication->ReleaseFrame();
+            return E_FAIL;
+        }
+        D3D11_TEXTURE2D_DESC descStaging{};
+        pCurOutput->StagingTexture->GetDesc(&descStaging);
+        if (descStaging.Width != descTexture.Width ||
+            descStaging.Height != descTexture.Height ||
+            descStaging.Format != descTexture.Format)
+        {
+            pCurOutput->Duplication->ReleaseFrame();
+            return E_FAIL;
+        }
+
+        m_pContext->CopyResource(pCurOutput->StagingTexture.Get(), pTexture.Get());
+
+        D3D11_MAPPED_SUBRESOURCE mappedResource;
+        hr = m_pContext->Map(pCurOutput->StagingTexture.Get(), 0, D3D11_MAP_READ, 0, &mappedResource);
+        if (FAILED(hr))
+        {
+            pCurOutput->Duplication->ReleaseFrame();
+            return hr;
+        }
+
+#ifdef TEST_FRAME_SAVE
+        // 테스트를 위한 Bitmap 저장
+        {
+            clock_t currentTime = clock();
+            BYTE* pData = static_cast<BYTE*>(mappedResource.pData);
+            std::string strFileName = std::format("CapturedFrame_{}.bmp", currentTime);
+            SaveBitmap(strFileName, pData, descTexture.Width, descTexture.Height, mappedResource.RowPitch);
+        }
+#endif
+
+        m_pContext->Unmap(pCurOutput->StagingTexture.Get(), 0);
+
+        pCurOutput->Duplication->ReleaseFrame();
+        return S_OK;
+    }
+
+    HRESULT CCaptureDevice::InitializeDuplication(UINT nOutputIndex)
+    {
+        if (nOutputIndex >= m_outputs.size())
+        {
+            return E_INVALIDARG;
+        }
+        SDxgiOutputInfo* pCurOutput = &m_outputs[nOutputIndex];
+        if (pCurOutput->Duplication != nullptr)
+        {
+            return S_OK;
+        }
+        if (!pCurOutput->Desc.AttachedToDesktop)
+        {
+            return DXGI_ERROR_NOT_CURRENTLY_AVAILABLE;
+        }
+        Microsoft::WRL::ComPtr<IDXGIOutputDuplication> pDuplication = nullptr;
+        HRESULT hr = pCurOutput->Output1->DuplicateOutput(m_pDevice.Get(), pDuplication.GetAddressOf());
+        if (FAILED(hr))
+        {
+            return hr;
+        }
+        pCurOutput->Duplication = std::move(pDuplication);
+
+        hr = InitializeStagingTexture(nOutputIndex);
+        if (FAILED(hr))
+        {
+            pCurOutput->Duplication.Reset();
+            return hr;
+        }
+
+        return hr;
+    }
+
+    void CCaptureDevice::ReleaseDuplication(UINT nOutputIndex)
+    {
+        if (nOutputIndex >= m_outputs.size())
+        {
+            return;
+        }
+        SDxgiOutputInfo* pCurOutput = &m_outputs[nOutputIndex];
+        if (pCurOutput->Duplication == nullptr)
+        {
+            return;
+        }
+        pCurOutput->Duplication.Reset();
+        pCurOutput->StagingTexture.Reset();
     }
 } // namespace esk::deskpop::engine::capture
