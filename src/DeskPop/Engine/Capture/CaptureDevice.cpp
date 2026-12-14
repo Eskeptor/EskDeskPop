@@ -479,19 +479,113 @@ namespace esk::deskpop::engine::capture
             return hr;
         }
 
+        const UINT nWidth = descTexture.Width;
+        const UINT nHeight = descTexture.Height;
+        const size_t nOutputPitch = static_cast<size_t>(nWidth) * 4;
+        const size_t nOutputSize = nOutputPitch * nHeight;
+        if (m_vOutputBuffer.size() != nOutputSize)
+        {
+            m_vOutputBuffer.resize(nOutputSize);
+        }
+        const BYTE* pSource = static_cast<const BYTE*>(mappedResource.pData);
+        for (UINT y = 0; y < nHeight; ++y)
+        {
+            const BYTE* pSrcRow = pSource + y * mappedResource.RowPitch;
+            BYTE* pDstRow = m_vOutputBuffer.data() + y * nOutputPitch;
+            ::memcpy_s(pDstRow, nOutputPitch, pSrcRow, nOutputPitch);
+        }
+        // 이 지점에서는 hr이 FAILED 이더라도 Unmap을 호출해야 하므로, Unmap 호출 후 hr을 반환하도록 한다.
+        hr = CompositeColorCursor(m_vOutputBuffer.data(), nWidth, nHeight, nOutputPitch);
+
 #ifdef TEST_FRAME_SAVE
         // 테스트를 위한 Bitmap 저장
         {
             clock_t currentTime = clock();
-            BYTE* pData = static_cast<BYTE*>(mappedResource.pData);
+            BYTE* pData = m_vOutputBuffer.data();
             std::string strFileName = std::format("CapturedFrame_{}.bmp", currentTime);
-            SaveBitmap(strFileName, pData, descTexture.Width, descTexture.Height, mappedResource.RowPitch);
+            SaveBitmap(strFileName, pData, nWidth, nHeight, nOutputPitch);
         }
 #endif
 
         m_pContext->Unmap(pCurOutput->StagingTexture.Get(), 0);
 
         pCurOutput->Duplication->ReleaseFrame();
+        return hr;
+    }
+
+    HRESULT CCaptureDevice::CompositeColorCursor(BYTE* pDestination, UINT nWidth, UINT nHeight, UINT nPitch)
+    {
+        if (pDestination == nullptr ||
+            nWidth == 0 ||
+            nHeight == 0 ||
+            nPitch == 0)
+        {
+            return E_INVALIDARG;
+        }
+        if (!m_stMouseInfo.IsEnableShape ||
+            !m_stMouseInfo.CursorVisible)
+        {
+            return S_FALSE;
+        }
+        if (m_stMouseInfo.ShapeInfo.Type != DXGI_OUTDUPL_POINTER_SHAPE_TYPE_COLOR)
+        {
+            return S_FALSE;
+        }
+
+        const UINT nCursorWidth = m_stMouseInfo.ShapeInfo.Width;
+        const UINT nCursorHeight = m_stMouseInfo.ShapeInfo.Height;
+        const UINT nCursorPitch = m_stMouseInfo.ShapeInfo.Pitch;
+        const BYTE* pCursorBuffer = m_stMouseInfo.ShapeBuffer.data();
+        if (pCursorBuffer == nullptr)
+        {
+            return E_FAIL;
+        }
+        if (nPitch < static_cast<size_t>(nWidth) * 4)
+        {
+            return E_INVALIDARG;
+        }
+
+        const int32_t nCursorLeft = m_stMouseInfo.CursorPosition.x - m_stMouseInfo.ShapeInfo.HotSpot.x;
+        const int32_t nCursorTop = m_stMouseInfo.CursorPosition.y - m_stMouseInfo.ShapeInfo.HotSpot.y;
+        const int32_t nSrcLeft = max(0, -nCursorLeft);
+        const int32_t nSrcTop = max(0, -nCursorTop);
+        const int32_t nDstLeft = max(0, nCursorLeft);
+        const int32_t nDstTop = max(0, nCursorTop);
+        const int32_t nCopyWidth = min(static_cast<int32_t>(nCursorWidth) - nSrcLeft, static_cast<int32_t>(nWidth) - nDstLeft);
+        const int32_t nCopyHeight = min(static_cast<int32_t>(nCursorHeight) - nSrcTop, static_cast<int32_t>(nHeight) - nDstTop);
+
+        if (nCopyWidth <= 0 ||
+            nCopyHeight <= 0)
+        {
+            return S_FALSE;
+        }
+        for (int32_t y = 0; y < nCopyHeight; ++y)
+        {
+            const BYTE* pCursorRow = pCursorBuffer + (nSrcTop + y) * nCursorPitch + nSrcLeft * 4;
+            BYTE* pDestRow = pDestination + (nDstTop + y) * nPitch + nDstLeft * 4;
+            for (int32_t x = 0; x < nCopyWidth; ++x)
+            {
+                const BYTE* pSource = pCursorRow + x * 4;
+                BYTE* pDest = pDestRow + x * 4;
+                const BYTE nAlpha = pSource[3];
+                if (nAlpha == 0)
+                {
+                    continue;
+                }
+                if (nAlpha == 255)
+                {
+                    pDest[0] = pSource[0];
+                    pDest[1] = pSource[1];
+                    pDest[2] = pSource[2];
+                    continue;
+                }
+                const UINT nInvAlpha = 255 - nAlpha;
+                pDest[0] = static_cast<BYTE>((pSource[0] * nAlpha + pDest[0] * nInvAlpha + 127) / 255);
+                pDest[1] = static_cast<BYTE>((pSource[1] * nAlpha + pDest[1] * nInvAlpha + 127) / 255);
+                pDest[2] = static_cast<BYTE>((pSource[2] * nAlpha + pDest[2] * nInvAlpha + 127) / 255);
+            }
+        }
+
         return S_OK;
     }
 
