@@ -408,29 +408,11 @@ namespace esk::deskpop::engine::capture
                 m_stMouseInfo.ShapeBufferSize = bufferSize;
                 m_stMouseInfo.IsEnableShape = true;
             }
+            else if (hr == DXGI_ERROR_MORE_DATA)
+            {
+                // 나중에 처리하기
+            }
         }
-        if (frameInfo.LastPresentTime.QuadPart == 0)
-        {
-            // 프레임이 없는 경우
-            hr = pCurOutput->Duplication->ReleaseFrame();
-            return hr;
-        }
-        ++m_stStatistics.DesktopImageFrameCount;
-
-#ifdef TEST_OUTPUT_FREAME_INFO
-        static std::chrono::steady_clock::time_point startTime = std::chrono::steady_clock::now();
-        std::chrono::steady_clock::time_point currentTime = std::chrono::steady_clock::now();
-        double dElapsed = std::chrono::duration<double>(currentTime - startTime).count();
-        if (dElapsed >= 1.0)
-        {
-            std::cout
-                << "AccumulatedFrames: " << frameInfo.AccumulatedFrames
-                << ", LastPresentTime: " << frameInfo.LastPresentTime.QuadPart
-                << ", LastMouseUpdateTime: " << frameInfo.LastMouseUpdateTime.QuadPart
-                << std::endl;
-            startTime = currentTime;
-        }
-#endif
 
         Microsoft::WRL::ComPtr<ID3D11Texture2D> pTexture = nullptr;
         hr = pResource.As(&pTexture);
@@ -459,63 +441,96 @@ namespace esk::deskpop::engine::capture
             pCurOutput->Duplication->ReleaseFrame();
             return E_FAIL;
         }
-        D3D11_TEXTURE2D_DESC descStaging{};
-        pCurOutput->StagingTexture->GetDesc(&descStaging);
-        if (descStaging.Width != descTexture.Width ||
-            descStaging.Height != descTexture.Height ||
-            descStaging.Format != descTexture.Format)
-        {
-            pCurOutput->Duplication->ReleaseFrame();
-            return E_FAIL;
-        }
-
-        m_pContext->CopyResource(pCurOutput->StagingTexture.Get(), pTexture.Get());
-
-        D3D11_MAPPED_SUBRESOURCE mappedResource;
-        hr = m_pContext->Map(pCurOutput->StagingTexture.Get(), 0, D3D11_MAP_READ, 0, &mappedResource);
-        if (FAILED(hr))
-        {
-            pCurOutput->Duplication->ReleaseFrame();
-            return hr;
-        }
-
         const UINT nWidth = descTexture.Width;
         const UINT nHeight = descTexture.Height;
         const size_t nOutputPitch = static_cast<size_t>(nWidth) * 4;
         const size_t nOutputSize = nOutputPitch * nHeight;
-        if (m_vOutputBuffer.size() != nOutputSize)
+        if (frameInfo.LastPresentTime.QuadPart != 0)
         {
-            m_vOutputBuffer.resize(nOutputSize);
+            ++m_stStatistics.DesktopImageFrameCount;
+
+            D3D11_TEXTURE2D_DESC descStaging{};
+            pCurOutput->StagingTexture->GetDesc(&descStaging);
+            if (descStaging.Width != descTexture.Width ||
+                descStaging.Height != descTexture.Height ||
+                descStaging.Format != descTexture.Format)
+            {
+                pCurOutput->Duplication->ReleaseFrame();
+                return E_FAIL;
+            }
+
+#ifdef TEST_OUTPUT_FREAME_INFO
+            static std::chrono::steady_clock::time_point startTime = std::chrono::steady_clock::now();
+            std::chrono::steady_clock::time_point currentTime = std::chrono::steady_clock::now();
+            double dElapsed = std::chrono::duration<double>(currentTime - startTime).count();
+            if (dElapsed >= 1.0)
+            {
+                std::cout
+                    << "AccumulatedFrames: " << frameInfo.AccumulatedFrames
+                    << ", LastPresentTime: " << frameInfo.LastPresentTime.QuadPart
+                    << ", LastMouseUpdateTime: " << frameInfo.LastMouseUpdateTime.QuadPart
+                    << std::endl;
+                startTime = currentTime;
+            }
+#endif
+            m_pContext->CopyResource(pCurOutput->StagingTexture.Get(), pTexture.Get());
+
+            D3D11_MAPPED_SUBRESOURCE mappedResource;
+            hr = m_pContext->Map(pCurOutput->StagingTexture.Get(), 0, D3D11_MAP_READ, 0, &mappedResource);
+            if (FAILED(hr))
+            {
+                pCurOutput->Duplication->ReleaseFrame();
+                return hr;
+            }
+            
+            if (pCurOutput->DesktopBuffer.size() != nOutputSize)
+            {
+                pCurOutput->DesktopBuffer.resize(nOutputSize);
+            }
+            const BYTE* pSource = static_cast<const BYTE*>(mappedResource.pData);
+            for (UINT y = 0; y < nHeight; ++y)
+            {
+                const BYTE* pSrcRow = pSource + static_cast<size_t>(y) * mappedResource.RowPitch;
+                BYTE* pDstRow = pCurOutput->DesktopBuffer.data() + static_cast<size_t>(y) * nOutputPitch;
+                errno_t err = ::memcpy_s(pDstRow, nOutputPitch, pSrcRow, nOutputPitch);
+                if (err != 0)
+                {
+                    m_pContext->Unmap(pCurOutput->StagingTexture.Get(), 0);
+                    pCurOutput->Duplication->ReleaseFrame();
+                    return E_FAIL;
+                }
+            }
+            pCurOutput->HasDesktopFrame = true;
+            m_pContext->Unmap(pCurOutput->StagingTexture.Get(), 0);
         }
-        const BYTE* pSource = static_cast<const BYTE*>(mappedResource.pData);
-        for (UINT y = 0; y < nHeight; ++y)
+        if (!pCurOutput->HasDesktopFrame)
         {
-            const BYTE* pSrcRow = pSource + y * mappedResource.RowPitch;
-            BYTE* pDstRow = m_vOutputBuffer.data() + y * nOutputPitch;
-            ::memcpy_s(pDstRow, nOutputPitch, pSrcRow, nOutputPitch);
+            pCurOutput->Duplication->ReleaseFrame();
+            return S_FALSE;
         }
+        pCurOutput->OutputBuffer = pCurOutput->DesktopBuffer;
+        
         // 이 지점에서는 hr이 FAILED 이더라도 Unmap을 호출해야 하므로, Unmap 호출 후 hr을 반환하도록 한다.
-        hr = CompositeColorCursor(m_vOutputBuffer.data(), nWidth, nHeight, nOutputPitch);
+        hr = CompositeColorCursor(pCurOutput, pCurOutput->OutputBuffer.data(), nWidth, nHeight, static_cast<UINT>(nOutputPitch));
 
 #ifdef TEST_FRAME_SAVE
         // 테스트를 위한 Bitmap 저장
         {
             clock_t currentTime = clock();
-            BYTE* pData = m_vOutputBuffer.data();
+            BYTE* pData = pCurOutput->OutputBuffer.data();
             std::string strFileName = std::format("CapturedFrame_{}.bmp", currentTime);
             SaveBitmap(strFileName, pData, nWidth, nHeight, nOutputPitch);
         }
 #endif
 
-        m_pContext->Unmap(pCurOutput->StagingTexture.Get(), 0);
-
         pCurOutput->Duplication->ReleaseFrame();
         return hr;
     }
 
-    HRESULT CCaptureDevice::CompositeColorCursor(BYTE* pDestination, UINT nWidth, UINT nHeight, UINT nPitch)
+    HRESULT CCaptureDevice::CompositeColorCursor(SDxgiOutputInfo* pCurOutput, BYTE* pDestination, UINT nWidth, UINT nHeight, UINT nPitch)
     {
-        if (pDestination == nullptr ||
+        if (pCurOutput == nullptr ||
+            pDestination == nullptr ||
             nWidth == 0 ||
             nHeight == 0 ||
             nPitch == 0)
@@ -540,30 +555,43 @@ namespace esk::deskpop::engine::capture
         {
             return E_FAIL;
         }
+        if (nCursorWidth == 0 ||
+            nCursorHeight == 0 ||
+            nCursorPitch < static_cast<size_t>(nCursorWidth) * 4)
+        {
+            return E_FAIL;
+        }
+        const size_t nRequiredSize = static_cast<size_t>(nCursorPitch) * nCursorHeight;
+        if (m_stMouseInfo.ShapeBufferSize < nRequiredSize)
+        {
+            return E_FAIL;
+        }
         if (nPitch < static_cast<size_t>(nWidth) * 4)
         {
             return E_INVALIDARG;
         }
 
-        const int32_t nCursorLeft = m_stMouseInfo.CursorPosition.x - m_stMouseInfo.ShapeInfo.HotSpot.x;
-        const int32_t nCursorTop = m_stMouseInfo.CursorPosition.y - m_stMouseInfo.ShapeInfo.HotSpot.y;
-        const int32_t nSrcLeft = max(0, -nCursorLeft);
-        const int32_t nSrcTop = max(0, -nCursorTop);
-        const int32_t nDstLeft = max(0, nCursorLeft);
-        const int32_t nDstTop = max(0, nCursorTop);
-        const int32_t nCopyWidth = min(static_cast<int32_t>(nCursorWidth) - nSrcLeft, static_cast<int32_t>(nWidth) - nDstLeft);
-        const int32_t nCopyHeight = min(static_cast<int32_t>(nCursorHeight) - nSrcTop, static_cast<int32_t>(nHeight) - nDstTop);
+        const LONG nCursorLeft = m_stMouseInfo.CursorPosition.x - pCurOutput->Desc.DesktopCoordinates.left - m_stMouseInfo.ShapeInfo.HotSpot.x;
+        const LONG nCursorTop = m_stMouseInfo.CursorPosition.y - pCurOutput->Desc.DesktopCoordinates.top - m_stMouseInfo.ShapeInfo.HotSpot.y;
+        const LONG nSrcLeft = max(0, -nCursorLeft);
+        const LONG nSrcTop = max(0, -nCursorTop);
+        const LONG nDstLeft = max(0, nCursorLeft);
+        const LONG nDstTop = max(0, nCursorTop);
+        const LONG nCopyWidth = min(static_cast<LONG>(nCursorWidth) - nSrcLeft, static_cast<LONG>(nWidth) - nDstLeft);
+        const LONG nCopyHeight = min(static_cast<LONG>(nCursorHeight) - nSrcTop, static_cast<LONG>(nHeight) - nDstTop);
 
         if (nCopyWidth <= 0 ||
             nCopyHeight <= 0)
         {
             return S_FALSE;
         }
-        for (int32_t y = 0; y < nCopyHeight; ++y)
+        for (LONG y = 0; y < nCopyHeight; ++y)
         {
-            const BYTE* pCursorRow = pCursorBuffer + (nSrcTop + y) * nCursorPitch + nSrcLeft * 4;
-            BYTE* pDestRow = pDestination + (nDstTop + y) * nPitch + nDstLeft * 4;
-            for (int32_t x = 0; x < nCopyWidth; ++x)
+            const size_t nCursorOffset = static_cast<size_t>(nSrcTop + y) * nCursorPitch + static_cast<size_t>(nSrcLeft) * 4;
+            const BYTE* pCursorRow = pCursorBuffer + nCursorOffset;
+            const size_t nDestOffset = static_cast<size_t>(nDstTop + y) * nPitch + static_cast<size_t>(nDstLeft) * 4;
+            BYTE* pDestRow = pDestination + nDestOffset;
+            for (LONG x = 0; x < nCopyWidth; ++x)
             {
                 const BYTE* pSource = pCursorRow + x * 4;
                 BYTE* pDest = pDestRow + x * 4;
